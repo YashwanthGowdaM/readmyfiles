@@ -322,13 +322,27 @@ export default function App() {
     [activeDoc?.item.id]
   );
 
+  useEffect(() => {
+    if (view === 'reader' && activeDoc) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p') {
+        if (window.readMyFileDesktop?.print) {
+          e.preventDefault();
+          window.readMyFileDesktop.print();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [view, activeDoc]);
+
   const isFullScreenFit = view === 'reader' && Boolean(activeDoc) && isFitMode;
 
   return (
     <div className="min-h-screen bg-[#F6F7F9] text-slate-900">
       {/* Top Navigation Bar (auto-hidden in Fit mode) */}
       {!isFullScreenFit && (
-        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
+        <header className="print-hide sticky top-0 z-30 border-b border-slate-200 bg-white">
           <div className="mx-auto flex h-[60px] max-w-[1400px] items-center justify-between gap-8 px-4 sm:px-6">
             {/* Zone 1: Brand logo + wordmark */}
             <button

@@ -14,4 +14,5 @@ contextBridge.exposeInMainWorld('readMyFileDesktop', {
   cacheSave: (item) => ipcRenderer.invoke('readmyfile:cache-save', item),
   cacheDelete: (id) => ipcRenderer.invoke('readmyfile:cache-delete', id),
   cacheClear: () => ipcRenderer.invoke('readmyfile:cache-clear'),
+  print: () => ipcRenderer.invoke('readmyfile:print'),
 });

@@ -8,6 +8,7 @@ import {
   Maximize2,
   Minimize2,
   PanelLeft,
+  Printer,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -47,11 +48,14 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pagesStackRef = useRef<HTMLDivElement | null>(null);
+  const printRootRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const pageInputRef = useRef<HTMLInputElement | null>(null);
   const zoomBeforeFitRef = useRef<number>(1.0);
   const hideOverlayTimerRef = useRef<number | null>(null);
   const isHoveringOverlayRef = useRef<boolean>(false);
+  const printUrlsRef = useRef<string[]>([]);
+  const printAbortRef = useRef<boolean>(false);
 
   const initialClampedPage = Math.max(1, Math.min(totalPages, initialPage));
   const [currentPage, setCurrentPage] = useState<number>(initialClampedPage);
@@ -62,6 +66,11 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
   const [copiedNotice, setCopiedNotice] = useState<boolean>(false);
   const [jumpError, setJumpError] = useState<string | null>(null);
   const [showFitOverlay, setShowFitOverlay] = useState<boolean>(false);
+  const [isPreparingPrint, setIsPreparingPrint] = useState<boolean>(false);
+  const [printProgress, setPrintProgress] = useState<{ done: number; total: number } | null>(null);
+  const [printPayload, setPrintPayload] = useState<
+    { kind: 'pdf'; urls: string[] } | { kind: 'html'; pages: string[] } | null
+  >(null);
 
   useEffect(() => {
     const startPage = Math.max(1, Math.min(totalPages, initialPage));
@@ -197,7 +206,139 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
     return () => document.removeEventListener('selectionchange', handleSelectionChange);
   }, []);
 
-  // Keyboard shortcuts for zoom
+  const cleanupPrint = useCallback(() => {
+    for (const url of printUrlsRef.current) {
+      if (url.startsWith('blob:')) {
+        URL.revokeObjectURL(url);
+      }
+    }
+    printUrlsRef.current = [];
+    setPrintPayload(null);
+    setIsPreparingPrint(false);
+    setPrintProgress(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      printAbortRef.current = true;
+      cleanupPrint();
+    };
+  }, [cleanupPrint]);
+
+  const handlePrint = useCallback(async () => {
+    if (isPreparingPrint) return;
+    printAbortRef.current = false;
+    setIsPreparingPrint(true);
+
+    try {
+      if (content.kind === 'pdf') {
+        setPrintProgress({ done: 0, total: totalPages });
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        const urls: string[] = [];
+
+        if (!ctx) {
+          throw new Error('Canvas unavailable for printing');
+        }
+
+        for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+          if (printAbortRef.current) break;
+
+          const page = await content.pdf.getPage(pageNum);
+          if (printAbortRef.current) break;
+
+          const viewport = page.getViewport({ scale: 1.75 });
+          canvas.width = Math.max(1, Math.floor(viewport.width));
+          canvas.height = Math.max(1, Math.floor(viewport.height));
+
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          await page.render({
+            canvas,
+            canvasContext: ctx,
+            viewport,
+          }).promise;
+
+          if (printAbortRef.current) break;
+
+          const url = await new Promise<string>((resolve) => {
+            canvas.toBlob((blob) => {
+              if (blob) {
+                resolve(URL.createObjectURL(blob));
+              } else {
+                resolve(canvas.toDataURL('image/png'));
+              }
+            }, 'image/png');
+          });
+
+          urls.push(url);
+          setPrintProgress({ done: pageNum, total: totalPages });
+        }
+
+        canvas.width = 0;
+        canvas.height = 0;
+
+        if (printAbortRef.current) {
+          for (const url of urls) {
+            if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+          }
+          return;
+        }
+
+        printUrlsRef.current = urls;
+        setPrintPayload({ kind: 'pdf', urls });
+      } else {
+        setPrintPayload({ kind: 'html', pages: content.pages });
+      }
+
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+
+      if (printAbortRef.current) {
+        cleanupPrint();
+        return;
+      }
+
+      if (printRootRef.current) {
+        const imgs = Array.from(printRootRef.current.querySelectorAll('img'));
+        await Promise.all(
+          imgs.map((img) =>
+            img.decode ? img.decode().catch(() => {}) : Promise.resolve()
+          )
+        );
+      }
+
+      if (printAbortRef.current) {
+        cleanupPrint();
+        return;
+      }
+
+      setIsPreparingPrint(false);
+      setPrintProgress(null);
+
+      if (window.readMyFileDesktop?.print) {
+        await window.readMyFileDesktop.print();
+        cleanupPrint();
+      } else {
+        let cleaned = false;
+        const finish = () => {
+          if (cleaned) return;
+          cleaned = true;
+          window.removeEventListener('afterprint', finish);
+          cleanupPrint();
+        };
+        window.addEventListener('afterprint', finish, { once: true });
+        window.print();
+      }
+    } catch {
+      cleanupPrint();
+    }
+  }, [cleanupPrint, content, isPreparingPrint, totalPages]);
+
+  // Keyboard shortcuts for zoom & print
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -210,12 +351,15 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
       } else if (e.key === '0') {
         e.preventDefault();
         onZoomChange(1.0);
+      } else if (e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        handlePrint();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [zoom, onZoomChange]);
+  }, [zoom, onZoomChange, handlePrint]);
 
   const exitFitMode = useCallback(() => {
     if (hideOverlayTimerRef.current) {
@@ -346,8 +490,8 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
       }}
       className={
         isFitMode
-          ? 'fixed inset-0 z-40 flex h-screen w-screen flex-col bg-[#F6F7F9]'
-          : 'flex h-[calc(100vh-61px)] flex-col bg-[#F6F7F9]'
+          ? 'print-reader-shell fixed inset-0 z-40 flex h-screen w-screen flex-col bg-[#F6F7F9]'
+          : 'print-reader-shell flex h-[calc(100vh-61px)] flex-col bg-[#F6F7F9]'
       }
     >
       {/* Floating Hover Controls in Fit Mode */}
@@ -365,7 +509,7 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
             isHoveringOverlayRef.current = false;
             scheduleOverlayHide();
           }}
-          className={`fixed top-4 left-1/2 z-50 -translate-x-1/2 transition-all duration-200 ${
+          className={`print-hide fixed top-4 left-1/2 z-50 -translate-x-1/2 transition-all duration-200 ${
             showFitOverlay
               ? 'pointer-events-auto translate-y-0 opacity-100'
               : 'pointer-events-none -translate-y-2 opacity-0'
@@ -444,6 +588,21 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
 
             <button
               type="button"
+              onClick={handlePrint}
+              disabled={isPreparingPrint}
+              title="Print document (Ctrl+P)"
+              className="inline-flex h-7 items-center gap-1.5 rounded border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:cursor-wait disabled:opacity-60 whitespace-nowrap"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              {isPreparingPrint
+                ? printProgress
+                  ? `${printProgress.done}/${printProgress.total}`
+                  : 'Printing...'
+                : 'Print'}
+            </button>
+
+            <button
+              type="button"
               onClick={exitFitMode}
               className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap"
             >
@@ -456,7 +615,7 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
 
       {/* Reader Control Bar (hidden in Fit mode) */}
       {!isFitMode && (
-        <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2.5 sm:px-6">
+        <div className="print-hide shrink-0 border-b border-slate-200 bg-white px-4 py-2.5 sm:px-6">
         <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-3">
           {/* Left: Back + Document Title + Unboxed Metadata */}
           <div className="flex min-w-0 items-center gap-3">
@@ -641,6 +800,23 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
 
             <button
               type="button"
+              onClick={handlePrint}
+              disabled={isPreparingPrint}
+              title="Print document (Ctrl+P)"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:cursor-wait disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              <span className="tabular-nums">
+                {isPreparingPrint
+                  ? printProgress
+                    ? `Preparing ${printProgress.done}/${printProgress.total}`
+                    : 'Preparing...'
+                  : 'Print'}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleEnterFitMode}
               title="Fill screen with document (Esc to exit)"
               className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
@@ -654,10 +830,16 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
       )}
 
       {/* Main Split Workspace */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div
+        className={
+          printPayload
+            ? 'print-hide flex min-h-0 flex-1 overflow-hidden'
+            : 'print-scroll-unlock flex min-h-0 flex-1 overflow-hidden'
+        }
+      >
         {/* Collapsible Page Index Rail (hidden in Fit mode) */}
         {!isFitMode && showPageIndex && (
-          <aside className="hidden w-[220px] shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
+          <aside className="print-hide hidden w-[220px] shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
             <div className="border-b border-slate-100 px-4 py-3">
               <div className="table-header-cell">Page Index</div>
             </div>
@@ -696,7 +878,7 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
         {/* Smooth Scrolling Document Canvas */}
         <div
           ref={scrollContainerRef}
-          className={`flex-1 overflow-y-auto overflow-x-auto scroll-smooth ${
+          className={`print-scroll-unlock flex-1 overflow-y-auto overflow-x-auto scroll-smooth ${
             isFitMode ? 'px-2 py-4 sm:px-4' : 'px-4 py-6 sm:px-8'
           }`}
         >
@@ -736,6 +918,32 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Dedicated Print-Only Output */}
+      {printPayload && (
+        <div id="readmyfile-print-root" ref={printRootRef}>
+          {printPayload.kind === 'pdf'
+            ? printPayload.urls.map((url, idx) => (
+                <div key={`print-pdf-${idx}`} className="print-pdf-page">
+                  <img src={url} alt={`Page ${idx + 1}`} />
+                </div>
+              ))
+            : printPayload.pages.map((html, idx) => (
+                <div key={`print-html-${idx}`} className="print-html-page">
+                  <div
+                    className="doc-sheet-prose flex-1"
+                    dangerouslySetInnerHTML={{ __html: html }}
+                  />
+                  <div className="mt-4 flex items-center justify-between border-t border-slate-200/80 pt-3 text-[11px] text-slate-400">
+                    <span className="max-w-[460px] truncate">{item.name}</span>
+                    <span className="tabular-nums font-medium text-slate-500">
+                      Page {idx + 1} of {printPayload.pages.length}
+                    </span>
+                  </div>
+                </div>
+              ))}
+        </div>
+      )}
     </div>
   );
 };

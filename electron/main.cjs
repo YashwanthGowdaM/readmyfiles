@@ -193,6 +193,24 @@ if (!gotLock) {
       return openFileDialog();
     });
 
+    ipcMain.handle('readmyfile:print', () => {
+      return new Promise((resolve) => {
+        if (!mainWindow || mainWindow.isDestroyed()) {
+          resolve(false);
+          return;
+        }
+        mainWindow.webContents.print(
+          {
+            silent: false,
+            printBackground: true,
+          },
+          (success) => {
+            resolve(Boolean(success));
+          }
+        );
+      });
+    });
+
     ipcMain.handle('readmyfile:cache-load-all', () => {
       const cacheDir = getCacheDir();
       const manifest = readCacheManifest();

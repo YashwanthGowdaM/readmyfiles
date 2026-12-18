@@ -22,6 +22,7 @@ export interface ReadMyFileDesktopBridge {
   cacheSave: (item: DesktopCachedDocument) => Promise<boolean>;
   cacheDelete: (id: string) => Promise<boolean>;
   cacheClear: () => Promise<boolean>;
+  print?: () => Promise<boolean>;
 }
 
 declare global {
